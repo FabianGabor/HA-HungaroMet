@@ -1,6 +1,7 @@
 """Tests for weather_data.py"""
 
 import io
+import math
 import zipfile
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,7 @@ from custom_components.hungaromet.weather_data import (
     clean_data,
     add_distance_column,
     calculate_mean_values,
+    _calculate_vector_mean_direction,
     haversine,
     process_daily_data,
     process_hourly_data,
@@ -124,6 +126,133 @@ def test_calculate_mean_values_missing_column():
     assert "temp" in result
     assert "missing_col" not in result
     assert result["temp"] == pytest.approx(21.0, abs=0.1)
+
+
+def _angle_diff(a, b):
+    """Smallest absolute difference between two angles in degrees."""
+    return abs((a - b + 180) % 360 - 180)
+
+
+def _vector_mean(directions, speeds=None):
+    """Run the vector mean on a DataFrame built from per-station values."""
+    data = {"dir": directions}
+    if speeds is not None:
+        data["speed"] = speeds
+    df = pd.DataFrame(data)
+    return _calculate_vector_mean_direction(
+        df, "dir", "speed" if speeds is not None else None
+    )
+
+
+def test_vector_mean_direction_wraps_around_north():
+    """350° and 10° average to north, not south."""
+    result = _vector_mean([350, 10], [5.0, 5.0])
+    assert _angle_diff(result, 0) < 1e-6
+
+
+def test_vector_mean_direction_is_speed_weighted():
+    """A strong wind dominates a weak one."""
+    result = _vector_mean([90, 180], [10.0, 1.0])
+    expected = 90 + 5.710593  # atan(1/10) in degrees
+    assert result == pytest.approx(expected, abs=1e-3)
+
+
+def test_vector_mean_direction_without_speeds_uses_unit_vectors():
+    """Without speeds every direction counts equally."""
+    result = _vector_mean([90, 180])
+    assert result == pytest.approx(135.0, abs=1e-6)
+
+
+def test_vector_mean_direction_skips_missing_directions():
+    """Stations without a direction are ignored, even if they have a speed."""
+    result = _vector_mean([90, pd.NA, None], [5.0, 50.0, 50.0])
+    assert result == pytest.approx(90.0, abs=1e-6)
+
+
+def test_vector_mean_direction_partial_speed_uses_mean_of_known():
+    """A station missing its speed is weighted by the others' mean speed."""
+    # 90° stations weigh 2 and mean(10, 2) = 6 -> u = 8, v = 10
+    result = _vector_mean([0, 90, 90], [10.0, 2.0, pd.NA])
+    expected = math.degrees(math.atan2(8, 10))
+    assert result == pytest.approx(expected, abs=1e-6)
+
+
+def test_vector_mean_direction_single_known_speed():
+    """With one known speed, the unknown station gets that same weight."""
+    result = _vector_mean([90, 180], [4.0, pd.NA])
+    assert result == pytest.approx(135.0, abs=1e-6)
+
+
+def test_vector_mean_direction_all_speeds_missing_uses_unit_vectors():
+    """If no station has a speed, directions count equally."""
+    result = _vector_mean([90, 180], [pd.NA, float("nan")])
+    assert result == pytest.approx(135.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("bad_speed", [-5.0, float("inf"), "n/a", None])
+def test_vector_mean_direction_invalid_speed_treated_as_missing(bad_speed):
+    """Negative, infinite or non-numeric speeds count as missing."""
+    result = _vector_mean([90, 180], [bad_speed, 4.0])
+    assert result == pytest.approx(135.0, abs=1e-6)
+
+
+def test_vector_mean_direction_known_calm_and_unknown_returns_none():
+    """If every known speed is calm, stations without a speed add nothing."""
+    assert _vector_mean([90, 180], [0.0, pd.NA]) is None
+
+
+def test_vector_mean_direction_speed_column_absent_uses_unit_vectors():
+    """A speed column name that isn't in the DataFrame means no speeds."""
+    df = pd.DataFrame({"fd": [90, 180]})
+    result = _calculate_vector_mean_direction(df, "fd", "f")
+    assert result == pytest.approx(135.0, abs=1e-6)
+
+
+def test_vector_mean_direction_all_calm_returns_none():
+    """Zero speeds give no defined direction."""
+    assert _vector_mean([90, 180], [0.0, 0.0]) is None
+
+
+def test_vector_mean_direction_cancelling_returns_none():
+    """Opposite winds of equal speed cancel out."""
+    assert _vector_mean([0, 180], [5.0, 5.0]) is None
+
+
+def test_vector_mean_direction_no_data_returns_none():
+    """All-NA input returns None."""
+    assert _vector_mean([pd.NA], [pd.NA]) is None
+
+
+def test_calculate_mean_values_wind_direction_uses_vector_mean():
+    """Direction columns are vector-averaged, speeds stay arithmetic."""
+    df = pd.DataFrame({"fs": [4.0, 6.0], "fsd": [350, 10]})
+
+    result = calculate_mean_values(df, ["fs", "fsd"])
+
+    assert result["fs"] == pytest.approx(5.0)
+    # Speed-weighted: the 6 m/s wind at 10° pulls the result slightly east
+    assert result["fsd"] == pytest.approx(2.0197, abs=1e-3)
+
+
+def test_calculate_mean_values_wind_direction_partial_speed_column():
+    """A partially missing speed column (as after clean_data) still works."""
+    df = clean_data(
+        pd.DataFrame({"f": [4.0, -999, -999], "fd": [90, 180, -999]})
+    )
+
+    result = calculate_mean_values(df, ["f", "fd"])
+
+    assert result["f"] == pytest.approx(4.0)
+    assert result["fd"] == pytest.approx(135.0, abs=1e-6)
+
+
+def test_calculate_mean_values_wind_direction_without_speed_column():
+    """Without its speed column a direction is unit-vector averaged."""
+    df = pd.DataFrame({"fd": [350, 10]})
+
+    result = calculate_mean_values(df, ["fd"])
+
+    assert _angle_diff(result["fd"], 0) < 1e-6
 
 
 @patch("custom_components.hungaromet.weather_data.requests.get")
@@ -256,6 +385,9 @@ def test_process_hourly_data(mock_fetch):
     assert "average_sr_mj" in result
     assert "we" in result
     assert result["we"] == 1
+    assert result["average_fsd"] == pytest.approx(185.0, abs=1.0)
+    assert result["average_fxd"] == pytest.approx(205.0, abs=1.0)
+    assert result["average_fd"] == pytest.approx(175.0, abs=1.0)
     assert len(station_info) > 0
 
 

@@ -4,6 +4,7 @@ import math
 import zipfile
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -34,6 +35,9 @@ from homeassistant.util import dt as dt_util
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 15
+
+# Wind direction columns mapped to the speed column used to weight them
+WIND_DIRECTION_SPEED_PAIRS = {"fsd": "fs", "fxd": "fx", "fd": "f"}
 
 
 def _get_reference_coords(hass):
@@ -85,7 +89,57 @@ def calculate_mean_values(df: pd.DataFrame, numeric_columns: list) -> dict:
         col: (df[col].mean(skipna=True) if df[col].notna().any() else None)
         for col in numeric_columns
     }
+    for dir_col, speed_col in WIND_DIRECTION_SPEED_PAIRS.items():
+        if dir_col in means:
+            means[dir_col] = _calculate_vector_mean_direction(df, dir_col, speed_col)
     return means
+
+
+def _to_sanitized_float_array(values: pd.Series) -> np.ndarray:
+    """Convert values to a float array, with anything non-numeric as NaN."""
+    series = pd.to_numeric(values, errors="coerce")
+    arr = series.to_numpy(dtype=float, na_value=np.nan, copy=True)
+    arr[~np.isfinite(arr)] = np.nan
+    return arr
+
+
+def _calculate_vector_mean_direction(
+    df: pd.DataFrame, dir_col: str, speed_col: str | None = None
+) -> float | None:
+    """Return the speed-weighted vector mean of df[dir_col] in degrees.
+
+    Invalid directions are dropped, invalid speeds are treated as missing.
+    Speeds are used as weights for the directions. Partially missing speeds are filled in
+    as mean of the known speeds. If no speeds are known, all directions are weighted equally.
+
+    Returns None when there is no valid direction or the resultant vector is
+    zero (all calm, or opposing winds cancel out).
+    """
+    dirs = _to_sanitized_float_array(df[dir_col])
+    if speed_col is not None and speed_col in df.columns:
+        spds = _to_sanitized_float_array(df[speed_col])
+        spds[spds < 0] = np.nan
+    else:
+        spds = np.full(dirs.shape, np.nan)
+
+    has_dir = ~np.isnan(dirs)
+    if not has_dir.any():
+        return None
+    dirs = dirs[has_dir]
+    spds = spds[has_dir]
+
+    known = ~np.isnan(spds)
+    if known.any():
+        weights = np.where(known, spds, spds[known].mean())
+    else:
+        weights = np.ones_like(dirs)
+
+    rad = np.radians(dirs)
+    u = float(np.sum(weights * np.sin(rad)))
+    v = float(np.sum(weights * np.cos(rad)))
+    if math.hypot(u, v) < 1e-9:
+        return None
+    return (math.degrees(math.atan2(u, v)) + 360) % 360
 
 
 # Haversine function to calculate distance
